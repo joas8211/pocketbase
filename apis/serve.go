@@ -3,7 +3,6 @@ package apis
 import (
 	"context"
 	"crypto/tls"
-	"errors"
 	"log"
 	"net"
 	"net/http"
@@ -153,8 +152,6 @@ func Serve(app core.App, config ServeConfig) error {
 		ErrorLog: log.New(&serverErrorLogWriter{app: app}, "", 0),
 	}
 
-	var listener net.Listener
-
 	// graceful shutdown
 	// ---------------------------------------------------------------
 	// WaitGroup to block until server.ShutDown() returns because Serve and similar methods exit immediately.
@@ -191,10 +188,6 @@ func Serve(app core.App, config ServeConfig) error {
 	// wait for the graceful shutdown to complete before exit
 	defer func() {
 		wg.Wait()
-
-		if listener != nil {
-			_ = listener.Close()
-		}
 	}()
 	// ---------------------------------------------------------------
 
@@ -237,15 +230,6 @@ func Serve(app core.App, config ServeConfig) error {
 			}
 		}
 
-		if e.Listener == nil {
-			listener, err = net.Listen("tcp", addr)
-			if err != nil {
-				return err
-			}
-		} else {
-			listener = e.Listener
-		}
-
 		if e.InstallerFunc != nil {
 			app := e.App
 			installerFunc := e.InstallerFunc
@@ -260,11 +244,6 @@ func Serve(app core.App, config ServeConfig) error {
 	})
 	if serveHookErr != nil {
 		return serveHookErr
-	}
-
-	if listener == nil {
-		//nolint:staticcheck
-		return errors.New("The OnServe listener was not initialized. Did you forget to call the ServeEvent.Next() method?")
 	}
 
 	if config.ShowStartBanner {
@@ -283,22 +262,9 @@ func Serve(app core.App, config ServeConfig) error {
 		regular.Printf("└─ Dashboard: %s\n", color.CyanString("%s/_/", baseURL))
 	}
 
-	var serveErr error
-	if config.HttpsAddr != "" {
-		if config.HttpAddr != "" {
-			// start an additional HTTP server for redirecting the traffic to the HTTPS version
-			go http.ListenAndServe(config.HttpAddr, certManager.HTTPHandler(nil))
-		}
-
-		// start HTTPS server
-		serveErr = serveEvent.Server.ServeTLS(listener, "", "")
-	} else {
-		// OR start HTTP server
-		serveErr = serveEvent.Server.Serve(listener)
-	}
-	if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
-		return serveErr
-	}
+	// wait indefinitely instead of listening
+	wait := make(chan any)
+	<-wait
 
 	return nil
 }

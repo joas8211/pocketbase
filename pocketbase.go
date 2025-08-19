@@ -70,10 +70,8 @@ type Config struct {
 // If you want to initialize the application before calling [PocketBase.Start],
 // then you'll have to manually call [PocketBase.Bootstrap].
 func New() *PocketBase {
-	_, isUsingGoRun := inspectRuntime()
-
 	return NewWithConfig(Config{
-		DefaultDev: isUsingGoRun,
+		DefaultDev: true,
 	})
 }
 
@@ -87,8 +85,7 @@ func New() *PocketBase {
 func NewWithConfig(config Config) *PocketBase {
 	// initialize a default data directory based on the executable baseDir
 	if config.DefaultDataDir == "" {
-		baseDir, _ := inspectRuntime()
-		config.DefaultDataDir = filepath.Join(baseDir, "pb_data")
+		config.DefaultDataDir = "/pb_data"
 	}
 
 	if config.DefaultQueryTimeout == 0 {
@@ -286,23 +283,6 @@ func (pb *PocketBase) skipBootstrap() bool {
 	}
 
 	return false
-}
-
-// inspectRuntime tries to find the base executable directory and how it was run.
-//
-// note: we are using os.Args[0] and not os.Executable() since it could
-// break existing aliased binaries (eg. the community maintained homebrew package)
-func inspectRuntime() (baseDir string, withGoRun bool) {
-	if strings.HasPrefix(os.Args[0], os.TempDir()) {
-		// probably ran with go run
-		withGoRun = true
-		baseDir, _ = os.Getwd()
-	} else {
-		// probably ran with go build
-		withGoRun = false
-		baseDir = filepath.Dir(os.Args[0])
-	}
-	return
 }
 
 // newErrWriter returns a red colored stderr writter.

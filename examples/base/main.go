@@ -1,132 +1,119 @@
+//go:build js && wasm
+
 package main
 
 import (
+	"bytes"
+	"io"
 	"log"
 	"net/http"
+	"net/http/httptest"
 	"os"
-	"path/filepath"
-	"strings"
+	"syscall/js"
 
 	"github.com/pocketbase/pocketbase"
 	"github.com/pocketbase/pocketbase/apis"
 	"github.com/pocketbase/pocketbase/core"
-	"github.com/pocketbase/pocketbase/plugins/ghupdate"
-	"github.com/pocketbase/pocketbase/plugins/jsvm"
-	"github.com/pocketbase/pocketbase/plugins/migratecmd"
 	"github.com/pocketbase/pocketbase/tools/hook"
 )
 
 func main() {
+	host := os.Args[1]
 	app := pocketbase.New()
 
-	// ---------------------------------------------------------------
-	// Optional plugin flags:
-	// ---------------------------------------------------------------
-
-	var hooksDir string
-	app.RootCmd.PersistentFlags().StringVar(
-		&hooksDir,
-		"hooksDir",
-		"",
-		"the directory with the JS app hooks",
-	)
-
-	var hooksWatch bool
-	app.RootCmd.PersistentFlags().BoolVar(
-		&hooksWatch,
-		"hooksWatch",
-		true,
-		"auto restart the app on pb_hooks file change; it has no effect on Windows",
-	)
-
-	var hooksPool int
-	app.RootCmd.PersistentFlags().IntVar(
-		&hooksPool,
-		"hooksPool",
-		15,
-		"the total prewarm goja.Runtime instances for the JS app hooks execution",
-	)
-
-	var migrationsDir string
-	app.RootCmd.PersistentFlags().StringVar(
-		&migrationsDir,
-		"migrationsDir",
-		"",
-		"the directory with the user defined migrations",
-	)
-
-	var automigrate bool
-	app.RootCmd.PersistentFlags().BoolVar(
-		&automigrate,
-		"automigrate",
-		true,
-		"enable/disable auto migrations",
-	)
-
-	var publicDir string
-	app.RootCmd.PersistentFlags().StringVar(
-		&publicDir,
-		"publicDir",
-		defaultPublicDir(),
-		"the directory to serve static files",
-	)
-
-	var indexFallback bool
-	app.RootCmd.PersistentFlags().BoolVar(
-		&indexFallback,
-		"indexFallback",
-		true,
-		"fallback the request to index.html on missing static path, e.g. when pretty urls are used with SPA",
-	)
-
-	app.RootCmd.ParseFlags(os.Args[1:])
-
-	// ---------------------------------------------------------------
-	// Plugins and hooks:
-	// ---------------------------------------------------------------
-
-	// load jsvm (pb_hooks and pb_migrations)
-	jsvm.MustRegister(app, jsvm.Config{
-		MigrationsDir: migrationsDir,
-		HooksDir:      hooksDir,
-		HooksWatch:    hooksWatch,
-		HooksPoolSize: hooksPool,
-	})
-
-	// migrate command (with js templates)
-	migratecmd.MustRegister(app, app.RootCmd, migratecmd.Config{
-		TemplateLang: migratecmd.TemplateLangJS,
-		Automigrate:  automigrate,
-		Dir:          migrationsDir,
-	})
-
-	// GitHub selfupdate
-	ghupdate.MustRegister(app, app.RootCmd, ghupdate.Config{})
-
-	// static route to serves files from the provided public dir
-	// (if publicDir exists and the route path is not already defined)
 	app.OnServe().Bind(&hook.Handler[*core.ServeEvent]{
 		Func: func(e *core.ServeEvent) error {
-			if !e.Router.HasRoute(http.MethodGet, "/{path...}") {
-				e.Router.GET("/{path...}", apis.Static(os.DirFS(publicDir), indexFallback))
-			}
-
+			js.Global().Set("PB_REQUEST", js.FuncOf(func(this js.Value, args []js.Value) any {
+				req := args[0]
+				res := args[1]
+				handle(e.Server.Handler, req, res)
+				return nil
+			}))
 			return e.Next()
 		},
-		Priority: 999, // execute as latest as possible to allow users to provide their own route
 	})
 
-	if err := app.Start(); err != nil {
+	if err := app.Bootstrap(); err != nil {
+		log.Fatal(err)
+	}
+
+	err := apis.Serve(app, apis.ServeConfig{
+		HttpAddr:           host,
+		HttpsAddr:          "",
+		ShowStartBanner:    true,
+		AllowedOrigins:     []string{"*"},
+		CertificateDomains: []string{},
+	})
+	if err != nil {
 		log.Fatal(err)
 	}
 }
 
-// the default pb_public dir location is relative to the executable
-func defaultPublicDir() string {
-	if strings.HasPrefix(os.Args[0], os.TempDir()) {
-		// most likely ran with go run
-		return "./pb_public"
+func handle(handler http.Handler, req js.Value, res js.Value) {
+	body := make([]byte, req.Get("body").Get("length").Int())
+	js.CopyBytesToGo(body, req.Get("body"))
+	request, err := http.NewRequest(
+		req.Get("method").String(),
+		req.Get("url").String(),
+		bytes.NewReader(body),
+	)
+	if err != nil {
+		log.Println(err)
+		err = setErrorResponse(res)
+		if err != nil {
+			log.Println(err)
+		}
+		return
 	}
 
-	return filepath.Join(os.Args[0], "../pb_public")
+	headers := req.Get("headers")
+	count := headers.Get("length").Int()
+	for i := range count {
+		request.Header.Add(
+			headers.Index(i).Index(0).String(),
+			headers.Index(i).Index(1).String(),
+		)
+	}
+
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, request)
+	response := recorder.Result()
+	err = setResponse(res, response)
+	if err != nil {
+		log.Println(err)
+		err = setErrorResponse(res)
+		if err != nil {
+			log.Println(err)
+		}
+	}
+}
+
+func setResponse(dst js.Value, src *http.Response) error {
+	headers := []any{}
+	for key, values := range src.Header {
+		for _, value := range values {
+			headers = append(headers, js.ValueOf([]any{key, value}))
+		}
+	}
+
+	data, err := io.ReadAll(src.Body)
+	if err != nil {
+		return err
+	}
+
+	body := js.Global().Get("Uint8Array").New(len(data))
+	js.CopyBytesToJS(body, data)
+
+	dst.Set("status", src.StatusCode)
+	dst.Set("statusText", src.Status)
+	dst.Set("headers", headers)
+	dst.Set("body", body)
+	return nil
+}
+
+func setErrorResponse(dst js.Value) error {
+	recorder := httptest.NewRecorder()
+	recorder.WriteHeader(500)
+	response := recorder.Result()
+	return setResponse(dst, response)
 }

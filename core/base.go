@@ -10,9 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/fatih/color"
@@ -395,11 +393,6 @@ func (app *BaseApp) Bootstrap() error {
 			return err
 		}
 
-		// ensure that data dir exist
-		if err := os.MkdirAll(app.DataDir(), os.ModePerm); err != nil {
-			return err
-		}
-
 		if err := app.initDataDB(); err != nil {
 			return err
 		}
@@ -750,31 +743,7 @@ func (app *BaseApp) NewBackupsFilesystem() (*filesystem.System, error) {
 //
 // NB! It relies on execve which is supported only on UNIX based systems.
 func (app *BaseApp) Restart() error {
-	if runtime.GOOS == "windows" {
-		return errors.New("restart is not supported on windows")
-	}
-
-	execPath, err := os.Executable()
-	if err != nil {
-		return err
-	}
-
-	event := &TerminateEvent{}
-	event.App = app
-	event.IsRestart = true
-
-	return app.OnTerminate().Trigger(event, func(e *TerminateEvent) error {
-		_ = e.App.ResetBootstrapState()
-
-		// attempt to restart the bootstrap process in case execve returns an error for some reason
-		defer func() {
-			if err := e.App.Bootstrap(); err != nil {
-				app.Logger().Error("Failed to rebootstrap the application after failed app.Restart()", "error", err)
-			}
-		}()
-
-		return syscall.Exec(execPath, os.Args, os.Environ())
-	})
+	return errors.New("restart is not supported")
 }
 
 // RunSystemMigrations applies all new migrations registered in the [core.SystemMigrations] list.
@@ -1172,35 +1141,22 @@ func (app *BaseApp) OnBatchRequest() *hook.Hook[*BatchRequestEvent] {
 func (app *BaseApp) initDataDB() error {
 	dbPath := filepath.Join(app.DataDir(), "data.db")
 
-	concurrentDB, err := app.config.DBConnect(dbPath)
+	db, err := app.config.DBConnect(dbPath)
 	if err != nil {
 		return err
 	}
-	concurrentDB.DB().SetMaxOpenConns(app.config.DataMaxOpenConns)
-	concurrentDB.DB().SetMaxIdleConns(app.config.DataMaxIdleConns)
-	concurrentDB.DB().SetConnMaxIdleTime(3 * time.Minute)
-
-	nonconcurrentDB, err := app.config.DBConnect(dbPath)
-	if err != nil {
-		return err
-	}
-	nonconcurrentDB.DB().SetMaxOpenConns(1)
-	nonconcurrentDB.DB().SetMaxIdleConns(1)
-	nonconcurrentDB.DB().SetConnMaxIdleTime(3 * time.Minute)
 
 	if app.IsDev() {
-		nonconcurrentDB.QueryLogFunc = func(ctx context.Context, t time.Duration, sql string, rows *sql.Rows, err error) {
+		db.QueryLogFunc = func(ctx context.Context, t time.Duration, sql string, rows *sql.Rows, err error) {
 			color.HiBlack("[%.2fms] %v\n", float64(t.Milliseconds()), normalizeSQLLog(sql))
 		}
-		nonconcurrentDB.ExecLogFunc = func(ctx context.Context, t time.Duration, sql string, result sql.Result, err error) {
+		db.ExecLogFunc = func(ctx context.Context, t time.Duration, sql string, result sql.Result, err error) {
 			color.HiBlack("[%.2fms] %v\n", float64(t.Milliseconds()), normalizeSQLLog(sql))
 		}
-		concurrentDB.QueryLogFunc = nonconcurrentDB.QueryLogFunc
-		concurrentDB.ExecLogFunc = nonconcurrentDB.ExecLogFunc
 	}
 
-	app.concurrentDB = concurrentDB
-	app.nonconcurrentDB = nonconcurrentDB
+	app.concurrentDB = db
+	app.nonconcurrentDB = db
 
 	return nil
 }
@@ -1234,24 +1190,13 @@ func (app *BaseApp) initAuxDB() error {
 	// (see https://github.com/pocketbase/pocketbase/issues/5607)
 	dbPath := filepath.Join(app.DataDir(), "auxiliary.db")
 
-	concurrentDB, err := app.config.DBConnect(dbPath)
+	db, err := app.config.DBConnect(dbPath)
 	if err != nil {
 		return err
 	}
-	concurrentDB.DB().SetMaxOpenConns(app.config.AuxMaxOpenConns)
-	concurrentDB.DB().SetMaxIdleConns(app.config.AuxMaxIdleConns)
-	concurrentDB.DB().SetConnMaxIdleTime(3 * time.Minute)
 
-	nonconcurrentDB, err := app.config.DBConnect(dbPath)
-	if err != nil {
-		return err
-	}
-	nonconcurrentDB.DB().SetMaxOpenConns(1)
-	nonconcurrentDB.DB().SetMaxIdleConns(1)
-	nonconcurrentDB.DB().SetConnMaxIdleTime(3 * time.Minute)
-
-	app.auxConcurrentDB = concurrentDB
-	app.auxNonconcurrentDB = nonconcurrentDB
+	app.auxConcurrentDB = db
+	app.auxNonconcurrentDB = db
 
 	return nil
 }

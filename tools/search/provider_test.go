@@ -13,7 +13,6 @@ import (
 
 	"github.com/pocketbase/dbx"
 	"github.com/pocketbase/pocketbase/tools/list"
-	_ "modernc.org/sqlite"
 )
 
 func TestNewProvider(t *testing.T) {
